@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1 (2026-12-06)
+
+Stricter sender checks.
+
+- A transfer is accepted only from an untagged Tailscale node of the same
+  user as the receiving device, so a shared or tagged node cannot send even
+  with a leaked token.
+- The sender is identified by the names the tailnet assigns (MagicDNS and
+  computed name), no longer by the hostname a device reports about itself.
+- The node a trusted host first sends from is remembered (its StableID);
+  another node with the same name is refused. `nirushare trust` again after
+  reinstalling a device.
+
 ## 0.4.0 (2026-11-07)
 
 Discord webhooks.

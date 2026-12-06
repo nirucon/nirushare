@@ -26,6 +26,11 @@ struct Config {
 struct Trusted {
     host: String,
     token: String,
+    /// The Tailscale node (StableID) first seen sending with this token.
+    /// Later transfers must come from the same node; trusting the host
+    /// again clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Outgoing {
@@ -307,11 +312,37 @@ fn tailscale() -> Result<(Option<Peer>, Vec<Peer>), String> {
     peers.sort_by(|a, b| a.host.cmp(&b.host));
     Ok((own, peers))
 }
-fn whois_hosts(ip: &str) -> Result<Vec<String>, String> {
+/// Who a Tailscale address belongs to, as the control server says.
+struct Identity {
+    /// Its MagicDNS name and computed name. Both are assigned by the tailnet;
+    /// the hostname a device reports about itself is not used.
+    hosts: Vec<String>,
+    /// The node's StableID.
+    node: Option<String>,
+    /// An untagged node of the same Tailscale user as this device.
+    owned: bool,
+}
+/// The Tailscale user this device belongs to.
+fn own_user() -> Option<u64> {
+    static USER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *USER.get_or_init(|| {
+        let out = Command::new("tailscale")
+            .args(["status", "--json", "--peers=false"])
+            .output()
+            .ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        v.get("Self")?.get("UserID")?.as_u64()
+    })
+}
+fn whois(ip: &str) -> Result<Identity, String> {
     // Test-only: the node name every local sender is reported as.
     #[cfg(feature = "test-transport")]
     if let Ok(host) = std::env::var("NIRUSHARE_TEST_WHOIS") {
-        return Ok(vec![host]);
+        return Ok(Identity {
+            hosts: vec![host],
+            node: std::env::var("NIRUSHARE_TEST_NODE").ok(),
+            owned: std::env::var_os("NIRUSHARE_TEST_FOREIGN").is_none(),
+        });
     }
     let out = Command::new("tailscale")
         .args(["whois", "--json", ip])
@@ -322,6 +353,9 @@ fn whois_hosts(ip: &str) -> Result<Vec<String>, String> {
     }
     let value: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("whois json: {e}"))?;
+    identity_of(&value, own_user())
+}
+fn identity_of(value: &serde_json::Value, own_user: Option<u64>) -> Result<Identity, String> {
     let node = value.get("Node").ok_or("whois has no node identity")?;
     let mut hosts = Vec::new();
     for key in ["Name", "ComputedName"] {
@@ -329,31 +363,70 @@ fn whois_hosts(ip: &str) -> Result<Vec<String>, String> {
             hosts.push(v.trim_end_matches('.').to_string());
         }
     }
-    if let Some(v) = node
-        .get("Hostinfo")
-        .and_then(|v| v.get("Hostname"))
-        .and_then(|v| v.as_str())
-    {
-        hosts.push(v.to_string());
-    }
     hosts.retain(|h| !h.is_empty());
     if hosts.is_empty() {
         return Err("whois has no usable node name".into());
     }
-    Ok(hosts)
+    let tagged = node
+        .get("Tags")
+        .and_then(|t| t.as_array())
+        .is_some_and(|t| !t.is_empty());
+    let user = node.get("User").and_then(|u| u.as_u64());
+    Ok(Identity {
+        hosts,
+        node: node
+            .get("StableID")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        owned: !tagged && user.is_some() && user == own_user,
+    })
 }
 fn host_matches(expected: &str, actual: &str) -> bool {
     expected == actual
         || expected.split('.').next() == Some(actual)
         || actual.split('.').next() == Some(expected)
 }
-fn verify_remote(expected: &str, ip: &str) -> Result<(), String> {
-    let hosts = whois_hosts(ip)?;
-    if hosts.iter().any(|h| host_matches(expected, h)) {
-        Ok(())
-    } else {
-        Err("Tailscale identity does not match the trusted host".into())
+/// Check the sending node against the trusted host its token belongs to.
+/// Returns the node's StableID when it should be pinned (first contact).
+fn verify_identity(trusted: &Trusted, who: &Identity) -> Result<Option<String>, String> {
+    if !who.owned {
+        return Err("the sending node is not one of this user's own devices".into());
     }
+    if !who.hosts.iter().any(|h| host_matches(&trusted.host, h)) {
+        return Err("Tailscale identity does not match the trusted host".into());
+    }
+    match (&trusted.node, &who.node) {
+        (Some(pinned), Some(node)) if pinned != node => Err(format!(
+            "{} is now another Tailscale node; trust it again if it was reinstalled",
+            trusted.host
+        )),
+        (None, Some(node)) => Ok(Some(node.clone())),
+        _ => Ok(None),
+    }
+}
+fn verify_remote(cfg: &Config, sender: &str, ip: &str) -> Result<(), String> {
+    let trusted = cfg
+        .trusted
+        .iter()
+        .find(|t| t.host == sender)
+        .ok_or("not trusted")?;
+    let who = whois(ip)?;
+    if let Some(node) = verify_identity(trusted, &who)? {
+        // First verified contact: remember the node.
+        static PIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh = load_config()?;
+        if let Some(t) = fresh
+            .trusted
+            .iter_mut()
+            .find(|t| t.host == sender && t.node.is_none())
+        {
+            t.node = Some(node);
+            save_config(&fresh)?;
+        }
+    }
+    Ok(())
 }
 fn find_peer<'a>(peers: &'a [Peer], host: &str) -> Option<&'a Peer> {
     peers
@@ -660,7 +733,7 @@ fn handle_share(
     let auth = req.header("Authorization");
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
     let sender = credentials(&cfg, token).ok_or_else(|| http_err(401, "unauthorized"))?;
-    verify_remote(&sender, remote).map_err(|e| http_err(403, e))?;
+    verify_remote(&cfg, &sender, remote).map_err(|e| http_err(403, e))?;
     let id = req.header("X-Nirushare-Transfer");
     let kind = req.header("X-Nirushare-Kind");
     let name = req.header("X-Nirushare-Name");
@@ -2255,6 +2328,7 @@ fn trust(host: &str, token: &str) -> Result<(), String> {
     cfg.trusted.push(Trusted {
         host: host.to_string(),
         token: token.to_string(),
+        node: None,
     });
     save_config(&cfg)?;
     println!("trusted {host}");
@@ -2635,6 +2709,43 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_own_untagged_nodes_with_the_pinned_identity_may_send() {
+        use super::{identity_of, verify_identity, Trusted};
+        let whois = |name: &str, user: u64, tags: serde_json::Value, id: &str| {
+            serde_json::json!({"Node": {"Name": format!("{name}.tail.ts.net."),
+                "ComputedName": name, "User": user, "Tags": tags, "StableID": id,
+                "Hostinfo": {"Hostname": "void3"}}})
+        };
+        let trusted = |node: Option<&str>| Trusted {
+            host: "void3".into(),
+            token: "ab".repeat(24),
+            node: node.map(str::to_string),
+        };
+        let me = Some(7);
+        // Our own void3: accepted, and its node is pinned on first contact.
+        let own = identity_of(&whois("void3", 7, serde_json::Value::Null, "nA"), me).unwrap();
+        assert_eq!(verify_identity(&trusted(None), &own), Ok(Some("nA".into())));
+        assert_eq!(verify_identity(&trusted(Some("nA")), &own), Ok(None));
+        // The same name on another node: refused once pinned.
+        assert!(verify_identity(&trusted(Some("nB")), &own).is_err());
+        // Someone else's device, or a tagged (shared or server) node.
+        let foreign = identity_of(&whois("void3", 8, serde_json::Value::Null, "nA"), me).unwrap();
+        assert!(verify_identity(&trusted(None), &foreign).is_err());
+        let tagged = identity_of(
+            &whois("void3", 7, serde_json::json!(["tag:server"]), "nA"),
+            me,
+        )
+        .unwrap();
+        assert!(verify_identity(&trusted(None), &tagged).is_err());
+        // A device that only calls itself void3 (Hostinfo) is not void3.
+        let liar = identity_of(&whois("evil", 7, serde_json::Value::Null, "nE"), me).unwrap();
+        assert!(verify_identity(&trusted(None), &liar).is_err());
+        // Without knowing our own user, nothing is accepted.
+        let unknown = identity_of(&whois("void3", 7, serde_json::Value::Null, "nA"), None).unwrap();
+        assert!(verify_identity(&trusted(None), &unknown).is_err());
+    }
+
     use super::*;
 
     /// A private scratch directory, removed again when the test ends.
@@ -2700,6 +2811,7 @@ mod tests {
                 .map(|h| Trusted {
                     host: h.to_string(),
                     token: "ab".repeat(24),
+                    node: None,
                 })
                 .collect(),
         }
@@ -3030,6 +3142,7 @@ mod tests {
             trusted: vec![Trusted {
                 host: "x".into(),
                 token: String::new(),
+                node: None,
             }],
         };
         assert_eq!(
