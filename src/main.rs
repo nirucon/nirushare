@@ -394,11 +394,8 @@ fn credentials(cfg: &Config, token: &str) -> Option<String> {
     found
 }
 fn notifications_enabled() -> bool {
-    #[cfg(feature = "test-transport")]
-    if std::env::var_os("NIRUSHARE_TEST_NO_NOTIFY").is_some() {
-        return false;
-    }
-    true
+    // Only test builds can switch notifications off.
+    !(cfg!(feature = "test-transport") && std::env::var_os("NIRUSHARE_TEST_NO_NOTIFY").is_some())
 }
 fn incoming_notice(item: &InboxItem) {
     if !notifications_enabled() {
