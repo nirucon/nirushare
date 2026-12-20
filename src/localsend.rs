@@ -2641,8 +2641,12 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        // After a settings change (NIRU Settings runs this): tell the
+        // service, or start one when LocalSend is on and none runs.
         "reload" => {
-            control("reload");
+            if !control("reload") && load_settings().enabled {
+                start_service()?;
+            }
             Ok(())
         }
         // Ask the running service to announce itself (returns at once);
