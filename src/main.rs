@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod discord;
+mod localsend;
 
 const PORT: u16 = 47831;
 const MAX_BYTES: usize = 25 * 1024 * 1024;
@@ -71,6 +72,12 @@ struct InboxItem {
     path: String,
     text: String,
     read: bool,
+    /// Every file of a LocalSend transfer (kind `files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+    /// `localsend` for items that came over LocalSend; empty: NIRU Share.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    via: String,
 }
 
 fn home() -> PathBuf {
@@ -476,20 +483,41 @@ fn incoming_notice(item: &InboxItem) {
     }
     let item = item.clone();
     thread::spawn(move || {
-        let (summary, body) = if item.kind == "text" {
-            (
-                "Text received",
-                format!("Text received from {}", item.sender),
-            )
+        let via = if item.via == "localsend" {
+            " · LocalSend"
         } else {
-            (
-                "Image received",
-                format!("{} from {} · image", item.name, item.sender),
-            )
+            ""
+        };
+        let (summary, body) = match item.kind.as_str() {
+            "text" if item.via == "localsend" => {
+                let short: String = item.text.chars().take(160).collect();
+                (
+                    "Message received".to_string(),
+                    format!("From {}{via}\n{short}", item.sender),
+                )
+            }
+            "text" => (
+                "Text received".to_string(),
+                format!("Text received from {}", item.sender),
+            ),
+            "files" => (
+                format!("{} received", item.name),
+                format!("From {}{via} · {}", item.sender, item.path),
+            ),
+            "file" => (
+                "File received".to_string(),
+                format!("{} from {}{via}", item.name, item.sender),
+            ),
+            _ => (
+                "Image received".to_string(),
+                format!("{} from {}{via} · image", item.name, item.sender),
+            ),
         };
         let mut command = Command::new("notify-send");
-        command.args(["--app-name", "NIRU Share", "--wait", summary, &body]);
-        if item.kind == "text" {
+        command.args(["--app-name", "NIRU Share", "--wait", &summary, &body]);
+        if item.kind == "files" {
+            command.args(["--action=open=Open folder"]);
+        } else if item.kind == "text" {
             command.args(["--action=copy=Copy", "--action=inbox=Open inbox"]);
         } else {
             command.args(["--action=open=Open", "--action=folder=Open folder"]);
@@ -830,6 +858,8 @@ fn commit_share(
         path,
         text,
         read: false,
+        files: Vec::new(),
+        via: String::new(),
     };
     let meta = data_dir().join("inbox").join(format!("{id}.json"));
     let tmp = meta.with_extension("part");
@@ -912,8 +942,24 @@ fn listen_addr() -> Result<String, String> {
 
 fn serve() -> Result<(), String> {
     use std::sync::mpsc;
-    let addr = listen_addr()?;
-    let listener = std::net::TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    // LocalSend (LAN) works without Tailscale; it runs as the settings say.
+    thread::spawn(localsend::daemon);
+    let (addr, listener) = loop {
+        let bound = listen_addr().and_then(|addr| {
+            std::net::TcpListener::bind(&addr)
+                .map(|l| (addr.clone(), l))
+                .map_err(|e| format!("bind {addr}: {e}"))
+        });
+        match bound {
+            Ok(pair) => break pair,
+            // Keep serving LocalSend and look for Tailscale again later.
+            Err(e) if localsend::load_settings().enabled => {
+                eprintln!("nirushare: {e}; LocalSend only, Tailscale retried in a minute");
+                thread::sleep(Duration::from_secs(60));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let wake = match bind_wake() {
         Ok(sock) => Some(sock),
         Err(e) => {
@@ -2595,6 +2641,25 @@ fn copy_item(id: &str) -> Result<(), String> {
             .write_all(item.text.as_bytes())
             .map_err(|e| e.to_string())?;
         child.wait().map_err(|e| e.to_string())?;
+    } else if matches!(item.kind.as_str(), "file" | "files") {
+        // Files: their paths as text.
+        let paths = if item.files.is_empty() {
+            item.path.clone()
+        } else {
+            item.files.join("\n")
+        };
+        let mut child = Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        child
+            .stdin
+            .as_mut()
+            .ok_or("xclip stdin")?
+            .write_all(paths.as_bytes())
+            .map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
     } else if !item.path.is_empty() {
         let _ = Command::new("xclip")
             .args([
@@ -2676,7 +2741,7 @@ fn main() {
             Ok(())
         }
         Some("--help") | None => {
-            println!("NIRUSHARE {}\nUsage: nirushare serve|devices|trust HOST TOKEN|revoke HOST|token|send --to HOST|--all [--file PATH|--stdin]|send --to discord:NAME [FILE|-|--clipboard] [--yes]|discord list|check|preview|confirm|undo|help|inbox [--clear-read] [--older-than 30d] [--yes]|outbox|status [--json|--text]|copy ID|open ID|email", env!("CARGO_PKG_VERSION"));
+            println!("NIRUSHARE {}\nUsage: nirushare serve|devices|trust HOST TOKEN|revoke HOST|token|send --to HOST|--all [--file PATH|--stdin]|send --to discord:NAME [FILE|-|--clipboard] [--yes]|discord list|check|preview|confirm|undo|help|inbox [--clear-read] [--older-than 30d] [--yes]|outbox|status [--json|--text]|copy ID|open ID|email|localsend help", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some("serve") => serve(),
@@ -2699,6 +2764,7 @@ fn main() {
         Some("copy") if args.len() == 2 => copy_item(&args[1]),
         Some("open") if args.len() == 2 => open_item(&args[1]),
         Some("email") => email(),
+        Some("localsend") => localsend::command(&args[1..]),
         Some(other) => Err(format!("unknown command: {other}")),
     };
     if let Err(e) = result {
@@ -3288,6 +3354,8 @@ mod tests {
             path: path.display().to_string(),
             text: String::new(),
             read,
+            files: Vec::new(),
+            via: String::new(),
         };
         let mine = received.join("1-a.png");
         fs::write(&mine, b"png").unwrap();

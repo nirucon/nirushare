@@ -345,3 +345,16 @@ transport. The device protocol, pairing and trust rules above are unchanged.
 - Delivery uses the durable outbox. HTTP 429 honours `Retry-After`; 5xx and
   network errors back off; other 4xx are permanent failures.
 
+
+
+## Addendum (0.5.0): LocalSend
+
+LocalSend protocol v2 on the local network is a second, opt-in transport
+next to Tailscale, for phones and computers outside the tailnet. It does not
+change the Tailscale contract above (pairing, node identity, Tailscale-only
+binding of port 47831). LocalSend binds TCP and UDP 53317 on all interfaces
+only while `enabled = true` in `localsend.toml`, accepts peers only from
+private, link-local and Tailscale addresses, and never saves anything from a
+device that is not known without asking (or declines it in `known-only`).
+Known devices are identified by their TLS client certificate. Details and the
+interoperability record: docs/LOCALSEND.md.

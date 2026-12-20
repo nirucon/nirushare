@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0 (2026-12-20)
+
+LocalSend compatibility.
+
+- New: `nirushare localsend` speaks the LocalSend protocol v2, so phones and
+  computers with the stock LocalSend app see this machine and send files,
+  folders and text to it, and NIRU Share sends to them
+  (`nirushare localsend send --to DEVICE FILE...|--text|--clipboard`).
+  Multicast discovery on 224.0.0.167:53317, HTTPS with a self-signed
+  certificate, register, prepare-upload, upload and cancel; tested against
+  the LocalSend 1.18.2 app and CLI (docs/LOCALSEND.md).
+- Trust: `accept = known` (default: known devices at once, others asked in a
+  notification with Accept, Always accept and Decline), `ask` or `known-only`,
+  and an optional PIN with a lockout after three wrong ones. Known devices are
+  identified by the certificate they present in the TLS handshake.
+- Received transfers become inbox items (image, file, or "N files", and text
+  messages) with a notification; files go to Downloads or `folder`, never
+  overwrite, never hidden, checked against size and SHA-256.
+- Off until turned on: `nirushare localsend on|off|status|devices|announce|known|set`
+  and `~/.config/nirushare/localsend.toml` (also in NIRU Settings). The service
+  runs inside `nirushare serve`, steps aside while the LocalSend app is open,
+  and accepts connections only from the LAN, link-local and Tailscale
+  addresses.
+- `nirushare serve` keeps running without Tailscale when LocalSend is on and
+  binds the Tailscale address once it appears (retried every minute).
+- Inbox items gained `files` and `via`; Copy on a file item copies its paths.
+
 ## 0.4.1 (2026-12-06)
 
 Stricter sender checks.

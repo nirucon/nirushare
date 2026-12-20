@@ -1,6 +1,6 @@
 # NIRUSHARE
 
-Send clipboard text, screenshots and images between your own trusted NIRUX devices over Tailscale, or post them to a Discord channel through a webhook you set up.
+Send clipboard text, screenshots and images between your own trusted NIRUX devices over Tailscale, exchange files with phones and computers running LocalSend, or post to a Discord channel through a webhook you set up.
 
 **Status: alpha** · Part of the [NIRUX](https://github.com/nirucon/nirux) suite · [MIT License](LICENSE)
 
@@ -31,6 +31,10 @@ file-drop service.
 - Optional Discord webhooks: post clipboard text, links, screenshots, images
   and files to a channel, always after a preview that names the target, with
   **Undo** for 5 minutes. None are configured by default.
+- LocalSend compatible (protocol v2): phones and computers with the stock
+  LocalSend app see this machine and send files, folders and text to it; NIRUX
+  sends to them. Ask, known devices only or PIN; no LocalSend app needed here.
+  Off until turned on. See [LocalSend](#localsend).
 - NIRUX integration: session service, NIRU Launcher **Share** view, an optional
   NIRUBAR entry, NIRUNOTIFY actions (Copy, Open, Open folder), sharing from the
   NIRUSHOT review, and mail drafts.
@@ -101,6 +105,39 @@ removed without `--yes`. Copy and Open mark an item read.
 
 `nirushare email` opens a draft with `xdg-email`; an image becomes an
 attachment. Nothing is ever sent silently.
+
+## LocalSend
+
+NIRU Share can talk to the [LocalSend](https://localsend.org) app on phones,
+tablets and computers in the same network (protocol v2). Turn it on once:
+
+```sh
+nirushare localsend on            # discoverable as the host name, receive into Downloads
+nirushare localsend status        # state, name, trust, folder, fingerprint
+nirushare localsend devices --scan            # LocalSend devices nearby
+nirushare localsend send --to pixel photo.jpg Documents/
+nirushare localsend send --to pixel --text "hello"
+nirushare localsend send --to pixel --clipboard
+nirushare localsend set accept known-only     # or ask, known (default)
+nirushare localsend set pin 4711              # senders must enter it
+nirushare localsend set folder ~/Downloads/Phone
+nirushare localsend known                     # devices accepted without asking
+nirushare localsend off
+```
+
+On the phone, open LocalSend: this machine shows up under Nearby devices. A
+transfer from a device you have not accepted before asks in a notification:
+**Accept**, **Always accept from NAME** or **Decline**. Received files land in
+Downloads (or the folder you chose), appear in the inbox and the NIRU Launcher
+**Share** view, and a text message becomes a text item. In the Share view,
+each LocalSend device nearby has a row to send the clipboard or the pending
+screenshot to it.
+
+While the LocalSend app itself is open on this machine, NIRU Share steps
+aside (both need port 53317) and comes back when it closes. The firewall must
+allow TCP and UDP 53317 from the local network; NIRUX does that when LocalSend
+is on. Protocol details, the trust model and the interoperability tests are in
+[docs/LOCALSEND.md](docs/LOCALSEND.md).
 
 ## Discord webhooks
 
@@ -189,6 +226,9 @@ Pairing is done with `token`, `trust` and `revoke`, which write the trust
 records to `~/.config/nirushare/config.json`. The only file you edit by hand is
 the optional `~/.config/nirushare/webhooks.toml` (see Discord webhooks).
 The receiving port is fixed (TCP 47831, reached over Tailscale only).
+LocalSend has its own settings in `~/.config/nirushare/localsend.toml`
+(`nirushare localsend set`, NIRU Settings); it uses TCP and UDP 53317 on the
+local network while it is on.
 
 ## Files and paths
 
@@ -202,7 +242,12 @@ The receiving port is fixed (TCP 47831, reached over Tailscale only).
 | `~/.local/share/nirushare/dedup/` | Dedup receipts, kept for 30 days |
 | `~/.local/state/nirushare/out/` | Queued outgoing items |
 | `~/.local/state/nirushare/history.jsonl` | Finished transfers (no content, newest 500 kept) |
-| `$XDG_RUNTIME_DIR/nirushare/` | Private wake-up socket |
+| `$XDG_RUNTIME_DIR/nirushare/` | Private wake-up and LocalSend control sockets |
+| `~/.config/nirushare/localsend.toml` | LocalSend settings |
+| `~/.config/nirushare/localsend-cert.der`, `localsend-key.der` | LocalSend identity (0600) |
+| `~/.config/nirushare/localsend-known.json` | LocalSend devices accepted without asking |
+| `~/.local/state/nirushare/localsend-devices.json` | LocalSend devices seen recently |
+| XDG Downloads (or `folder`) | Files received over LocalSend |
 | XDG Downloads `/nirushare/` | Received images |
 
 All directories are private to the user, and XDG variables replace the defaults
@@ -222,15 +267,20 @@ place where `notify-send` supports it.
 - **"no Discord webhook named NAME":** add it to
   `~/.config/nirushare/webhooks.toml`; `nirushare discord check` validates the
   file and `--online` asks Discord whether the webhook still exists.
+- **The phone does not see this machine (LocalSend):** `nirushare localsend
+  status` must say `on`; both must be in the same network (guest Wi-Fi often
+  blocks devices from each other); the firewall must allow TCP and UDP 53317
+  from the LAN. `paused` means the LocalSend app is open here; close it.
 - **Nothing is received:** check that `nirushare serve` runs in the session
   (its log is `~/.local/state/niruwm/nirushare.log`).
 
 ### Privacy and scope
 
-- Tailscale is the only transport between devices. The one exception is a
-  Discord webhook that you configure yourself, used only after you confirm a
-  preview. No central cloud, telemetry, automatic clipboard synchronization or
-  open file-drop service.
+- Tailscale is the transport between your own NIRUX devices. The exceptions
+  are a Discord webhook that you configure yourself, used only after you
+  confirm a preview, and LocalSend on the local network, which is off until
+  you turn it on and asks before anything from an unknown device is saved. No
+  central cloud, telemetry or automatic clipboard synchronization.
 - Received content is never executed or opened automatically.
 - Configuration, trust records and inbox permissions are user-scoped.
 - There is no relay, chat, central inbox or cloud-style delivery guarantee.
